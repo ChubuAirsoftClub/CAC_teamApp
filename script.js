@@ -270,14 +270,20 @@ function render() {
   const activePlayers = players.filter(p => p.active !== false);
   document.getElementById('total-players-count').textContent = `参加者: ${activePlayers.length}名`;
 
-  if (activePlayers.length === 0) {
-    rankingList.innerHTML = '<div class="text-center text-slate-500 py-8 text-sm">参加中の部員がいません</div>';
+  const displayPlayers = players.filter(
+    p => p.active !== false || (Number(p.points) || 0) !== 0
+  );
+
+  if (displayPlayers.length === 0) {
+    rankingList.innerHTML = '<div class="text-center text-slate-500 py-8 text-sm">表示対象の部員がいません</div>';
   } else {
-    const sorted = [...activePlayers].sort((a, b) => b.points - a.points);
+    const sorted = [...displayPlayers].sort((a, b) => (Number(b.points) || 0) - (Number(a.points) || 0));
     let currentRank = 1;
 
     sorted.forEach((p, idx) => {
-      if (idx > 0 && p.points < sorted[idx - 1].points) {
+      const pts = Number(p.points) || 0;
+      const prevPts = idx > 0 ? (Number(sorted[idx - 1].points) || 0) : pts;
+      if (idx > 0 && pts < prevPts) {
         currentRank = idx + 1;
       }
 
