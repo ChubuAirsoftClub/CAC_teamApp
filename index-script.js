@@ -116,11 +116,10 @@ function render() {
   const activePlayers = players.filter(p => p.active !== false);
   document.getElementById('total-players-count').textContent = `参加者: ${activePlayers.length}名`;
 
-  if(players.length === 0) {
-    rankingList.innerHTML = '<div class="text-center text-slate-500 py-8 text-sm">部員が登録されていません</div>';
+  if (activePlayers.length === 0) {
+    rankingList.innerHTML = '<div class="text-center text-slate-500 py-8 text-sm">参加中の部員がいません</div>';
   } else {
-    const activePlayers = players.filter(p => p.active !== false);
-    const sorted = [...activePlayers].sort((a,b) => b.points - a.points);
+    const sorted = [...activePlayers].sort((a, b) => b.points - a.points);
     let currentRank = 1;
 
     sorted.forEach((p, idx) => {
