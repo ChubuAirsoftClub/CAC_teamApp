@@ -1,0 +1,141 @@
+name: CI/CD - Deploy to Cloud Run
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'firebase.json'
+      - 'firestore.rules'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'firebase.json'
+      - 'firestore.rules'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PROJECT_ID: manage-sys-chubu-airsoft-club
+  REGION: asia-northeast1
+  SERVICE_NAME: teaming-chubu-airsoft-app
+  GAR_LOCATION: asia-northeast1-docker.pkg.dev
+  GAR_REPOSITORY: cloud-run-source-deploy
+  WIF_PROVIDER: projects/325136716938/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+  WIF_SERVICE_ACCOUNT: github-deployer@manage-sys-chubu-airsoft-club.iam.gserviceaccount.com
+  GOVULNCHECK_VERSION: v1.11.0
+
+jobs:
+  test-backend:
+    name: Backend Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify no legacy Firebase client references remain
+        run: |
+          if grep -rnE "cac-pointapp|firebasejs" static/ backend/; then
+            echo "Legacy Firebase client reference found!"
+            exit 1
+          fi
+
+      - name: Set up Go
+        id: go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'backend/go.mod'
+          cache-dependency-path: 'backend/go.sum'
+
+      - name: Cache govulncheck binary
+        id: cache-govulncheck
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/govulncheck
+          key: govulncheck-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ env.GOVULNCHECK_VERSION }}
+
+      - name: Install govulncheck
+        if: steps.cache-govulncheck.outputs.cache-hit != 'true'
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          mkdir -p "$HOME/.cache/govulncheck"
+          GOBIN="$HOME/.cache/govulncheck" go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+
+      - name: Run Backend Static Analysis, Tests, Build & Vulnerability Check
+        working-directory: ./backend
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go vet ./...
+          go test -v ./...
+          go build -o /tmp/server ./cmd/server
+          "$HOME/.cache/govulncheck/govulncheck" ./...
+
+  deploy:
+    name: Build & Deploy to Cloud Run
+    needs: [test-backend]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          token_format: 'access_token'
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Artifact Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.GAR_LOCATION }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Build and Push Container Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.GAR_LOCATION }}/${{ env.PROJECT_ID }}/${{ env.GAR_REPOSITORY }}/${{ env.SERVICE_NAME }}:${{ github.sha }}
+            ${{ env.GAR_LOCATION }}/${{ env.PROJECT_ID }}/${{ env.GAR_REPOSITORY }}/${{ env.SERVICE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v3
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+          service: ${{ env.SERVICE_NAME }}
+          region: ${{ env.REGION }}
+          image: ${{ env.GAR_LOCATION }}/${{ env.PROJECT_ID }}/${{ env.GAR_REPOSITORY }}/${{ env.SERVICE_NAME }}:${{ github.sha }}
+          env_vars: 'GOOGLE_CLOUD_PROJECT=${{ env.PROJECT_ID }}'
+          flags: '--memory=512Mi --cpu=1 --min-instances=0 --max-instances=3 --timeout=60'
+
+      - name: Output Service URL
+        run: echo "Deployed to ${{ steps.deploy.outputs.url }}"

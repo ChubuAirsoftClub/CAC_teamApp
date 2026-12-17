@@ -1,0 +1,4 @@
+backend/bin/
+.firebase/
+*.log
+.DS_Store

@@ -1,0 +1,55 @@
+rules_version = '2';
+
+// ===============================================================
+// 中部サバイバルゲーム部 / Chubu Airsoft Club (CAC)
+// チーム分け・ポイント管理アプリ (TeamingChubuAirsoftClubApp)
+// Cloud Firestore セキュリティルール
+// ===============================================================
+//
+// 【アーキテクチャ方針（サーバー集約型 / Default-Deny）】
+// - 本システムはプロジェクト `manage-sys-chubu-airsoft-club` の運用方針に準拠し、
+//   Cloud Run 上の Go バックエンド（Google Cloud Firestore SDK / サービスアカウント経由の
+//   IAM 認証）のみが Firestore の `sabage/mainData`、`members`、`sessions` を読み書きします。
+// - フロントエンドからの Firebase クライアント SDK / REST API による Firestore への
+//   直接接続・直接読み書きは全面禁止します（Firebase Authentication も使用しません）。
+// - サーバーサイド SDK（Go バックエンド）のアクセスは IAM 権限により評価され
+//   本セキュリティルールの評価対象外となるため、クライアントからのアクセスは
+//   すべて無条件で拒否（Default-Deny）します。
+//
+// ===============================================================
+// 想定データモデル（バックエンド管理・3コレクション）
+// ===============================================================
+//
+// コレクション: sabage
+//   ドキュメントID: mainData
+//   フィールド: players (list<map>), teams (list<map>), globalLogs (list<map>),
+//              pointRules (list<map>), gameRules (list<map>),
+//              adminPasswordHash (string, 任意), updatedAt (string / timestamp)
+//   ※ チーム編成・ポイント・ゲーム進行データおよび管理情報を含むため
+//     バックエンド API 経由でのみ操作・参照する
+//
+// コレクション: members
+//   ドキュメントID: UUIDv7 (id)
+//   フィールド: id (string), name (string), employee_number (string),
+//              role (string: admin/regular/sub/external), qr_token (string),
+//              password_hash (string, 任意), passkeys (list<map>, 任意),
+//              passkey_ids (list<string>, 任意), created_at (timestamp)
+//   ※ 個人情報・認証情報を含むためクライアント公開厳禁
+//
+// コレクション: sessions
+//   ドキュメントID: セッショントークン (token)
+//   フィールド: token (string), member_id (string), role (string),
+//              expires_at (timestamp), created_at (timestamp)
+//   ※ セッション管理情報のためクライアント公開厳禁
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-Deny: すべてのコレクションおよびサブコレクションへの
+    // クライアントからの直接読み取り・書き込みを完全に禁止する
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
