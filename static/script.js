@@ -10,6 +10,23 @@ let currentETag = '';
 let pollTimer = null;
 let isFetching = false;
 
+window.toggleAdminMenu = function() {
+  const menu = document.getElementById('admin-header-menu');
+  const icon = document.getElementById('admin-menu-icon');
+  if (!menu) return;
+  const isHidden = menu.classList.toggle('hidden');
+  if (icon) {
+    icon.className = isHidden ? 'fa-solid fa-bars text-sm' : 'fa-solid fa-xmark text-sm';
+  }
+};
+
+window.closeAdminMenu = function() {
+  const menu = document.getElementById('admin-header-menu');
+  const icon = document.getElementById('admin-menu-icon');
+  if (menu) menu.classList.add('hidden');
+  if (icon) icon.className = 'fa-solid fa-bars text-sm';
+};
+
 function showLoginModal(errorText) {
   isAuthenticated = false;
   stopPolling();
@@ -363,14 +380,20 @@ function render() {
   const activePlayers = players.filter(p => p.active !== false);
   document.getElementById('total-players-count').textContent = `参加者: ${activePlayers.length}名`;
 
-  if (players.length === 0) {
-    rankingList.innerHTML = '<div class="text-center text-slate-500 py-8 text-sm">部員が登録されていません</div>';
+  const displayPlayers = players.filter(
+    p => p.active !== false || (Number(p.points) || 0) !== 0
+  );
+
+  if (displayPlayers.length === 0) {
+    rankingList.innerHTML = '<div class="text-center text-slate-500 py-8 text-sm">表示対象の部員がいません</div>';
   } else {
-    const sorted = [...players].sort((a, b) => b.points - a.points);
+    const sorted = [...displayPlayers].sort((a, b) => (Number(b.points) || 0) - (Number(a.points) || 0));
     let currentRank = 1;
 
     sorted.forEach((p, idx) => {
-      if (idx > 0 && p.points < sorted[idx - 1].points) {
+      const pts = Number(p.points) || 0;
+      const prevPts = idx > 0 ? (Number(sorted[idx - 1].points) || 0) : pts;
+      if (idx > 0 && pts < prevPts) {
         currentRank = idx + 1;
       }
 

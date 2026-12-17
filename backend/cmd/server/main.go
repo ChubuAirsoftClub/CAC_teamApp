@@ -50,6 +50,7 @@ func registerStaticRoutes(mux *http.ServeMux, staticDir string) {
 	mux.HandleFunc("GET /style.css", serveAsset("style.css"))
 	mux.HandleFunc("GET /index-script.js", serveAsset("index-script.js"))
 	mux.HandleFunc("GET /script.js", serveAsset("script.js"))
+	mux.HandleFunc("GET /logo.png", serveAsset("logo.png"))
 }
 
 func main() {
