@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"os"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ type MemoryStore struct {
 	mu       sync.Mutex
 	members  map[string]model.AdminMember
 	sessions map[string]model.Session
+	ssoCodes map[string]model.SSOCode
 	state    model.TacticalData
 }
 
@@ -41,6 +43,7 @@ func NewMemoryStore() *MemoryStore {
 			admin.ID: admin,
 		},
 		sessions: make(map[string]model.Session),
+		ssoCodes: make(map[string]model.SSOCode),
 		state: model.TacticalData{
 			Players:    []model.Player{},
 			Teams:      model.DefaultTeams(),
@@ -57,6 +60,50 @@ func (s *MemoryStore) SeedMember(m model.AdminMember) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.members[m.ID] = m
+}
+
+// SeedSSOCode はテスト用にSSOコードを追加します
+func (s *MemoryStore) SeedSSOCode(c model.SSOCode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ssoCodes[c.Code] = c
+}
+
+func (s *MemoryStore) ConsumeSSOCode(_ context.Context, code, expectedTarget, expectedState string) (model.AdminMember, model.Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sso, ok := s.ssoCodes[code]
+	if !ok {
+		return model.AdminMember{}, model.Session{}, ErrUnauthorized
+	}
+	delete(s.ssoCodes, code)
+
+	if sso.Target != expectedTarget ||
+		len(sso.State) == 0 ||
+		len(sso.State) != len(expectedState) ||
+		subtle.ConstantTimeCompare([]byte(sso.State), []byte(expectedState)) != 1 ||
+		time.Now().After(sso.ExpiresAt) {
+		return model.AdminMember{}, model.Session{}, ErrUnauthorized
+	}
+
+	m, ok := s.members[sso.MemberID]
+	if !ok || (m.DeletedAt != nil && !m.DeletedAt.IsZero()) {
+		return model.AdminMember{}, model.Session{}, ErrUnauthorized
+	}
+	if m.Role != model.RoleAdmin {
+		return model.AdminMember{}, model.Session{}, ErrForbidden
+	}
+	if m.MustChangePassword {
+		return model.AdminMember{}, model.Session{}, ErrPasswordChangeReq
+	}
+
+	sess, err := newSessionModel(m.ID, m.Role)
+	if err != nil {
+		return model.AdminMember{}, model.Session{}, err
+	}
+	s.sessions[sess.Token] = sess
+	return m, sess, nil
 }
 
 func (s *MemoryStore) AuthenticateAdmin(_ context.Context, identifier, password string) (model.AdminMember, model.Session, error) {

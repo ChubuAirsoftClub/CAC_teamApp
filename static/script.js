@@ -205,6 +205,12 @@ window.handleLogout = async function() {
 
 // ページ読み込み時に認証状態を確認
 document.addEventListener('DOMContentLoaded', async () => {
+  const params = new URLSearchParams(window.location.search);
+  const hasSSOError = params.get('sso_error') === '1';
+  if (hasSSOError) {
+    window.history.replaceState(null, '', window.location.pathname);
+  }
+
   try {
     const res = await fetch('/api/auth/me', { cache: 'no-cache' });
     if (res.ok) {
@@ -212,10 +218,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       await fetchAdminState();
       startPolling();
     } else {
-      showLoginModal('');
+      showLoginModal(hasSSOError ? 'base 経由のログインに失敗しました。管理者アカウントで再度お試しください' : '');
     }
   } catch {
-    showLoginModal('');
+    showLoginModal(hasSSOError ? 'base 経由のログインに失敗しました。管理者アカウントで再度お試しください' : '');
   }
 
   document.addEventListener('visibilitychange', () => {

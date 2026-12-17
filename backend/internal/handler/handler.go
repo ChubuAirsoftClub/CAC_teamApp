@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -119,7 +121,7 @@ func IsPublicAPIRoute(method, path string) bool {
 	if !strings.HasPrefix(path, "/api/") {
 		return true
 	}
-	return (method == http.MethodGet && path == "/api/state") ||
+	return (method == http.MethodGet && (path == "/api/state" || path == "/api/auth/sso/start" || path == "/api/auth/sso/callback")) ||
 		(method == http.MethodPost && path == "/api/auth/login")
 }
 
@@ -271,6 +273,84 @@ func (h *APIHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	}
 	clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+}
+
+func ssoStateCookieName(r *http.Request) string {
+	if isSecureRequest(r) {
+		return "__Host-sso_state"
+	}
+	return "sso_state"
+}
+
+func clearSSOStateCookies(w http.ResponseWriter, r *http.Request) {
+	secure := isSecureRequest(r)
+	for _, name := range []string{"__Host-sso_state", "sso_state"} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+}
+
+// StartSSO は base.chubu-airsoft-club.app へのワンタイム SSO 認証を開始します
+func (h *APIHandler) StartSSO(w http.ResponseWriter, r *http.Request) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		writeError(w, http.StatusInternalServerError, "SSO状態の生成に失敗しました")
+		return
+	}
+	state := hex.EncodeToString(b)
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     ssoStateCookieName(r),
+		Value:    state,
+		Path:     "/",
+		MaxAge:   300,
+		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("BASE_APP_URL")), "/")
+	if baseURL == "" {
+		baseURL = "https://base.chubu-airsoft-club.app"
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, baseURL+"/?sso=teaming&state="+url.QueryEscape(state), http.StatusFound)
+}
+
+// SSOCallback は base から返されたワンタイム SSO コードを検証・消費して管理者セッションを発行します
+func (h *APIHandler) SSOCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
+	var cookieState string
+	if c, err := r.Cookie(ssoStateCookieName(r)); err == nil {
+		cookieState = strings.TrimSpace(c.Value)
+	}
+	clearSSOStateCookies(w, r)
+
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	queryState := strings.TrimSpace(r.URL.Query().Get("state"))
+	if code == "" || queryState == "" || cookieState == "" ||
+		len(queryState) != len(cookieState) ||
+		subtle.ConstantTimeCompare([]byte(queryState), []byte(cookieState)) != 1 {
+		http.Redirect(w, r, "/admin?sso_error=1", http.StatusFound)
+		return
+	}
+
+	_, sess, err := h.Store.ConsumeSSOCode(r.Context(), code, "teaming", queryState)
+	if err != nil {
+		http.Redirect(w, r, "/admin?sso_error=1", http.StatusFound)
+		return
+	}
+
+	setSessionCookie(w, r, sess.Token)
+	http.Redirect(w, r, "/admin", http.StatusFound)
 }
 
 type addPointsRequest struct {

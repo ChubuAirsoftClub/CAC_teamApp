@@ -9,6 +9,8 @@ func (h *APIHandler) RegisterAPIRoutes(mux *http.ServeMux) {
 
 	// 認証ルート
 	mux.HandleFunc("POST /api/auth/login", h.Login)
+	mux.HandleFunc("GET /api/auth/sso/start", h.StartSSO)
+	mux.HandleFunc("GET /api/auth/sso/callback", h.SSOCallback)
 	mux.HandleFunc("GET /api/auth/me", h.GetCurrentAdmin)
 	mux.HandleFunc("POST /api/auth/logout", h.Logout)
 

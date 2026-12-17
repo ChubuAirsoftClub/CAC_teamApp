@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -267,5 +269,109 @@ func TestGameplayFlowAndPublicStatePrivacy(t *testing.T) {
 	rec304 := doJSONReq(srv, http.MethodGet, "/api/state", nil, nil, map[string]string{"If-None-Match": etag})
 	if rec304.Code != http.StatusNotModified {
 		t.Fatalf("expected 304 Not Modified, got %d", rec304.Code)
+	}
+}
+
+func TestOneTimeSSOFlow(t *testing.T) {
+	srv, ms := setupTestServer()
+
+	// 1. /api/auth/sso/start で state Cookie と base への 302 が返ること
+	reqStart := httptest.NewRequest(http.MethodGet, "/api/auth/sso/start", nil)
+	recStart := httptest.NewRecorder()
+	srv.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusFound {
+		t.Fatalf("sso start: expected 302, got %d", recStart.Code)
+	}
+	loc := recStart.Header().Get("Location")
+	parsedLoc, err := url.Parse(loc)
+	if err != nil {
+		t.Fatalf("invalid redirect location %q: %v", loc, err)
+	}
+	if parsedLoc.Host != "base.chubu-airsoft-club.app" || parsedLoc.Query().Get("sso") != "teaming" {
+		t.Fatalf("unexpected sso redirect location: %q", loc)
+	}
+	state := parsedLoc.Query().Get("state")
+	if len(state) < 16 {
+		t.Fatalf("expected non-empty state, got %q", state)
+	}
+	startCookies := recStart.Result().Cookies()
+	if len(startCookies) == 0 || !startCookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly sso_state cookie, got %+v", startCookies)
+	}
+
+	// 2. 正常コード + 一致 state Cookie で /admin に 302 しセッション Cookie が発行されること
+	ms.SeedSSOCode(model.SSOCode{
+		Code:      "valid-code-1",
+		MemberID:  "admin-1",
+		Target:    "teaming",
+		State:     state,
+		ExpiresAt: time.Now().Add(time.Minute),
+		CreatedAt: time.Now(),
+	})
+	reqCB := httptest.NewRequest(http.MethodGet, "/api/auth/sso/callback?code=valid-code-1&state="+state, nil)
+	reqCB.AddCookie(startCookies[0])
+	recCB := httptest.NewRecorder()
+	srv.ServeHTTP(recCB, reqCB)
+	if recCB.Code != http.StatusFound || recCB.Header().Get("Location") != "/admin" {
+		t.Fatalf("sso callback valid: expected 302 /admin, got %d loc=%q", recCB.Code, recCB.Header().Get("Location"))
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range recCB.Result().Cookies() {
+		if c.Name == "session_token" && c.Value != "" {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected session_token cookie after sso callback, got %+v", recCB.Result().Cookies())
+	}
+
+	recMe := doJSONReq(srv, http.MethodGet, "/api/auth/me", nil, []*http.Cookie{sessionCookie}, nil)
+	if recMe.Code != http.StatusOK {
+		t.Fatalf("expected /api/auth/me 200 after SSO, got %d", recMe.Code)
+	}
+
+	// 3. 同一コードの2回目リプレイは失敗すること
+	reqReplay := httptest.NewRequest(http.MethodGet, "/api/auth/sso/callback?code=valid-code-1&state="+state, nil)
+	reqReplay.AddCookie(startCookies[0])
+	recReplay := httptest.NewRecorder()
+	srv.ServeHTTP(recReplay, reqReplay)
+	if recReplay.Code != http.StatusFound || recReplay.Header().Get("Location") != "/admin?sso_error=1" {
+		t.Fatalf("sso replay: expected 302 /admin?sso_error=1, got %d loc=%q", recReplay.Code, recReplay.Header().Get("Location"))
+	}
+
+	// 4. state 不一致（Login CSRF）、期限切れ、非管理者はすべて拒否されること
+	ms.SeedSSOCode(model.SSOCode{
+		Code: "csrf-code", MemberID: "admin-1", Target: "teaming", State: state, ExpiresAt: time.Now().Add(time.Minute),
+	})
+	reqCSRF := httptest.NewRequest(http.MethodGet, "/api/auth/sso/callback?code=csrf-code&state=wrong-state", nil)
+	reqCSRF.AddCookie(startCookies[0])
+	recCSRF := httptest.NewRecorder()
+	srv.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Header().Get("Location") != "/admin?sso_error=1" {
+		t.Fatalf("sso csrf: expected /admin?sso_error=1, got %q", recCSRF.Header().Get("Location"))
+	}
+
+	ms.SeedSSOCode(model.SSOCode{
+		Code: "expired-code", MemberID: "admin-1", Target: "teaming", State: state, ExpiresAt: time.Now().Add(-time.Second),
+	})
+	reqExp := httptest.NewRequest(http.MethodGet, "/api/auth/sso/callback?code=expired-code&state="+state, nil)
+	reqExp.AddCookie(startCookies[0])
+	recExp := httptest.NewRecorder()
+	srv.ServeHTTP(recExp, reqExp)
+	if recExp.Header().Get("Location") != "/admin?sso_error=1" {
+		t.Fatalf("sso expired: expected /admin?sso_error=1, got %q", recExp.Header().Get("Location"))
+	}
+
+	ms.SeedMember(model.AdminMember{ID: "reg-sso", Name: "一般", EmployeeNumber: "R1", Role: "regular"})
+	ms.SeedSSOCode(model.SSOCode{
+		Code: "reg-code", MemberID: "reg-sso", Target: "teaming", State: state, ExpiresAt: time.Now().Add(time.Minute),
+	})
+	reqReg := httptest.NewRequest(http.MethodGet, "/api/auth/sso/callback?code=reg-code&state="+state, nil)
+	reqReg.AddCookie(startCookies[0])
+	recReg := httptest.NewRecorder()
+	srv.ServeHTTP(recReg, reqReg)
+	if recReg.Header().Get("Location") != "/admin?sso_error=1" {
+		t.Fatalf("sso non-admin: expected /admin?sso_error=1, got %q", recReg.Header().Get("Location"))
 	}
 }

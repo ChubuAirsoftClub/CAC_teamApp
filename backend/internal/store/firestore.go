@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"time"
 
@@ -95,6 +96,71 @@ func (s *FirestoreStore) GetAdminBySession(ctx context.Context, token string) (m
 func (s *FirestoreStore) DeleteSession(ctx context.Context, token string) error {
 	_, err := s.client.Collection("sessions").Doc(token).Delete(ctx)
 	return err
+}
+
+func (s *FirestoreStore) ConsumeSSOCode(ctx context.Context, code, expectedTarget, expectedState string) (model.AdminMember, model.Session, error) {
+	if code == "" || expectedState == "" {
+		return model.AdminMember{}, model.Session{}, ErrUnauthorized
+	}
+	codeRef := s.client.Collection("sso_codes").Doc(code)
+	var sso model.SSOCode
+
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(codeRef)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				return ErrUnauthorized
+			}
+			return fmt.Errorf("SSOコードの取得に失敗しました: %w", err)
+		}
+		if !snap.Exists() {
+			return ErrUnauthorized
+		}
+		if err := snap.DataTo(&sso); err != nil {
+			_ = tx.Delete(codeRef)
+			return ErrUnauthorized
+		}
+		// 1回限りの消費を保証するため検証成否に関わらず即時削除する
+		if err := tx.Delete(codeRef); err != nil {
+			return fmt.Errorf("SSOコードの削除に失敗しました: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return model.AdminMember{}, model.Session{}, err
+	}
+
+	if sso.Target != expectedTarget ||
+		len(sso.State) == 0 ||
+		len(sso.State) != len(expectedState) ||
+		subtle.ConstantTimeCompare([]byte(sso.State), []byte(expectedState)) != 1 ||
+		time.Now().After(sso.ExpiresAt) {
+		return model.AdminMember{}, model.Session{}, ErrUnauthorized
+	}
+
+	mDoc, err := s.client.Collection("members").Doc(sso.MemberID).Get(ctx)
+	if err != nil || !mDoc.Exists() {
+		return model.AdminMember{}, model.Session{}, ErrUnauthorized
+	}
+	m := mapToAdminMember(mDoc.Data(), mDoc.Ref.ID)
+	if m.DeletedAt != nil && !m.DeletedAt.IsZero() {
+		return model.AdminMember{}, model.Session{}, ErrUnauthorized
+	}
+	if m.Role != model.RoleAdmin {
+		return model.AdminMember{}, model.Session{}, ErrForbidden
+	}
+	if m.MustChangePassword {
+		return model.AdminMember{}, model.Session{}, ErrPasswordChangeReq
+	}
+
+	sess, err := newSessionModel(m.ID, m.Role)
+	if err != nil {
+		return model.AdminMember{}, model.Session{}, err
+	}
+	if _, err := s.client.Collection("sessions").Doc(sess.Token).Set(ctx, sess); err != nil {
+		return model.AdminMember{}, model.Session{}, fmt.Errorf("セッションの保存に失敗しました: %w", err)
+	}
+	return m, sess, nil
 }
 
 func (s *FirestoreStore) GetState(ctx context.Context) (model.TacticalData, error) {

@@ -122,6 +122,16 @@ type Session struct {
 	CreatedAt time.Time `json:"created_at" firestore:"created_at"`
 }
 
+// SSOCode は base アプリから発行された短命ワンタイム認証コードです
+type SSOCode struct {
+	Code      string    `json:"code" firestore:"code"`
+	MemberID  string    `json:"member_id" firestore:"member_id"`
+	Target    string    `json:"target" firestore:"target"`
+	State     string    `json:"state" firestore:"state"`
+	ExpiresAt time.Time `json:"expires_at" firestore:"expires_at"`
+	CreatedAt time.Time `json:"created_at" firestore:"created_at"`
+}
+
 // DefaultTeams は初期チーム一覧を返します
 func DefaultTeams() []Team {
 	return []Team{

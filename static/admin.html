@@ -21,7 +21,15 @@
       </div>
       <div>
         <h2 class="text-base font-bold text-slate-100">管理者ログイン</h2>
-        <p class="text-xs text-slate-400 mt-1">社員番号（または名前）とパスワードを入力してログインしてください</p>
+        <p class="text-xs text-slate-400 mt-1">base（パスキー）または管理者アカウントでログインしてください</p>
+      </div>
+      <a href="/api/auth/sso/start" class="w-full bg-slate-700 hover:bg-slate-600 border border-slate-600 text-amber-400 font-bold py-2.5 rounded-lg text-sm transition flex items-center justify-center gap-2">
+        <i class="fa-solid fa-key"></i> base（パスキー）でログイン
+      </a>
+      <div class="flex items-center gap-2 text-[11px] text-slate-500">
+        <div class="flex-1 border-t border-slate-700"></div>
+        <span>または</span>
+        <div class="flex-1 border-t border-slate-700"></div>
       </div>
       <form onsubmit="handleLogin(event)" class="space-y-3">
         <input type="text" id="login-identifier" autocomplete="username" placeholder="社員番号 または 名前" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-sm text-white text-center focus:outline-none focus:border-amber-500">

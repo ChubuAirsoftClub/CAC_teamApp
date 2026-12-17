@@ -163,7 +163,8 @@ func SecurityAndCORS(next http.Handler) http.Handler {
 			}
 		}
 
-		if r.Method == http.MethodPost && r.URL.Path == "/api/auth/login" {
+		if (r.Method == http.MethodPost && r.URL.Path == "/api/auth/login") ||
+			(r.Method == http.MethodGet && r.URL.Path == "/api/auth/sso/callback") {
 			if !allowRateLimit("login:"+clientIP(r), 20, time.Now()) {
 				writeJSONError(w, http.StatusTooManyRequests, "リクエストが多すぎます。しばらく待ってから再試行してください")
 				return
