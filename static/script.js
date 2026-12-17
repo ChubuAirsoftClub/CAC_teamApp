@@ -471,35 +471,59 @@ function render() {
   if (players.length === 0) {
     membersList.innerHTML = '<div class="text-slate-500 italic text-xs">登録部員はいません</div>';
   } else {
+    const roleLabelMap = {
+      admin: { text: '管理者', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' },
+      regular: { text: '正部員', cls: 'bg-sky-500/20 text-sky-300 border-sky-500/40' },
+      sub: { text: '準部員', cls: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40' },
+      external: { text: '外部', cls: 'bg-slate-700 text-slate-300 border-slate-600' },
+    };
+
     players.forEach(p => {
       const item = document.createElement('div');
-      item.className = "flex justify-between items-center bg-slate-900 p-2 rounded border border-slate-800 text-xs";
+      item.className = "flex justify-between items-center gap-2 bg-slate-900 p-2 rounded border border-slate-800 text-xs";
 
       const teamOptions = `<option value="">未所属</option>` + teams.map(t =>
         `<option value="${escapeHtml(t.id)}" ${p.teamId === t.id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`
       ).join('');
 
-      const levelOptions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(lvl =>
-        `<option value="${lvl}" ${(p.level || 1) === lvl ? 'selected' : ''}>Lv.${lvl}</option>`
-      ).join('');
-
       const isChecked = p.active !== false ? 'checked' : '';
+      const isBase = p.source === 'base';
+
+      let badgeHtml = '';
+      if (isBase) {
+        const rb = roleLabelMap[p.role] || { text: '部員', cls: 'bg-slate-700 text-slate-300 border-slate-600' };
+        badgeHtml += `<span class="text-[10px] border px-1.5 py-0.5 rounded ${rb.cls}">${rb.text}</span>`;
+        if (p.checkedInToday) {
+          badgeHtml += `<span class="text-[10px] border px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border-emerald-500/40">QR済</span>`;
+        }
+      } else {
+        badgeHtml = `<span class="text-[10px] border px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border-purple-500/40">ゲスト</span>`;
+      }
+
+      const levelControl = isBase
+        ? `<span class="bg-slate-800 border border-slate-700 text-amber-400 font-bold text-[11px] rounded px-1.5 py-0.5">Lv.${p.level || 1}</span>`
+        : `<select onchange="updateLevel('${escapeHtml(p.id)}', this.value)" class="bg-slate-800 border border-slate-700 text-amber-400 font-bold text-[11px] rounded px-1.5 py-1">
+            ${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(lvl => `<option value="${lvl}" ${(p.level || 1) === lvl ? 'selected' : ''}>Lv.${lvl}</option>`).join('')}
+          </select>`;
+
+      const actionBtn = isBase
+        ? `<button type="button" onclick="openMemberDetail('${escapeHtml(p.id)}')" title="詳細" class="text-slate-400 hover:text-amber-400 transition px-1"><i class="fa-solid fa-circle-info"></i></button>`
+        : `<button type="button" onclick="deleteMember('${escapeHtml(p.id)}')" title="削除" class="text-slate-500 hover:text-rose-400 transition px-1"><i class="fa-solid fa-trash"></i></button>`;
 
       item.innerHTML = `
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
           <label class="flex items-center gap-1.5 cursor-pointer" title="自動振り分け対象にする">
             <input type="checkbox" ${isChecked} onchange="togglePlayerActive('${escapeHtml(p.id)}', this.checked)" class="accent-amber-500 w-3.5 h-3.5 rounded">
-            <span class="font-medium ${isChecked ? 'text-slate-200' : 'text-slate-500 line-through'}">${escapeHtml(p.name)}</span>
+            <span class="font-medium truncate ${isChecked ? 'text-slate-200' : 'text-slate-500'}">${escapeHtml(p.name)}</span>
           </label>
-          <select onchange="updateLevel('${escapeHtml(p.id)}', this.value)" class="bg-slate-800 border border-slate-700 text-amber-400 font-bold text-[11px] rounded px-1.5 py-1">
-            ${levelOptions}
-          </select>
+          ${badgeHtml}
+          ${levelControl}
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-1.5 shrink-0">
           <select onchange="assignTeam('${escapeHtml(p.id)}', this.value)" class="bg-slate-800 border border-slate-700 text-slate-300 text-[11px] rounded px-1.5 py-1">
             ${teamOptions}
           </select>
-          <button onclick="deleteMember('${escapeHtml(p.id)}')" class="text-slate-500 hover:text-rose-400 transition"><i class="fa-solid fa-trash"></i></button>
+          ${actionBtn}
         </div>
       `;
       membersList.appendChild(item);
@@ -625,9 +649,66 @@ window.addBulkMembers = async function() {
 };
 
 window.deleteMember = async function(pid) {
-  if (confirm('この部員を削除しますか？')) {
+  if (confirm('この一時ゲストを削除しますか？')) {
     await mutateAndRender(`/api/admin/members/${encodeURIComponent(pid)}`, 'DELETE');
   }
+};
+
+window.syncTodayCheckIns = async function() {
+  try {
+    const { data, res } = await apiRequest('/api/admin/members/sync-checkins', { method: 'POST' });
+    if (data) {
+      applyState(data, res.headers.get('ETag'));
+      alert(`当日QR受付を反映しました（${data.syncedCount || 0}名）`);
+    }
+  } catch (err) {
+    if (err.message !== 'Unauthorized') {
+      alert(err.message);
+    }
+  }
+};
+
+window.openMemberDetail = async function(pid) {
+  const modal = document.getElementById('member-detail-modal');
+  const titleEl = document.getElementById('detail-member-name');
+  const bodyEl = document.getElementById('member-detail-body');
+  if (!modal || !titleEl || !bodyEl) return;
+
+  titleEl.textContent = '部員詳細';
+  bodyEl.innerHTML = '<div class="text-slate-400 text-center py-4">読み込み中...</div>';
+  modal.classList.remove('hidden');
+
+  try {
+    const { data } = await apiRequest(`/api/admin/members/${encodeURIComponent(pid)}/detail`);
+    titleEl.textContent = data.name || '部員詳細';
+    const roleNames = { admin: '管理者', regular: '正部員', sub: '準部員', external: '外部部員' };
+    const stats = data.attendance_stats;
+    const annualText = stats ? `${Number(stats.annual_rate || 0).toFixed(1)}% (${stats.annual_attended_count || 0}/${stats.annual_total_events || 0})` : '-';
+    const totalText = stats ? `${Number(stats.total_rate || 0).toFixed(1)}% (${stats.total_attended_count || 0}/${stats.total_events || 0})` : '-';
+    const qrText = data.today_checked_in
+      ? `受付済${data.today_scanned_at ? ' (' + new Date(data.today_scanned_at).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) + ')' : ''}`
+      : '未受付';
+
+    bodyEl.innerHTML = `
+      <div class="grid grid-cols-2 gap-2 bg-slate-900 p-3 rounded-lg border border-slate-700">
+        <span class="text-slate-400">区分</span><span class="font-bold text-right">${escapeHtml(roleNames[data.role] || data.role || '-')}</span>
+        <span class="text-slate-400">社員番号</span><span class="font-mono text-right">${escapeHtml(data.employee_number || '-')}</span>
+        <span class="text-slate-400">レベル</span><span class="font-bold text-amber-400 text-right">Lv.${Number(data.level) || 1}</span>
+        <span class="text-slate-400">当日QR受付</span><span class="font-bold text-right ${data.today_checked_in ? 'text-emerald-400' : 'text-slate-400'}">${escapeHtml(qrText)}</span>
+        <span class="text-slate-400">期別出席率</span><span class="text-right">${escapeHtml(annualText)}</span>
+        <span class="text-slate-400">通算出席率</span><span class="text-right">${escapeHtml(totalText)}</span>
+      </div>
+    `;
+  } catch (err) {
+    if (err.message !== 'Unauthorized') {
+      bodyEl.innerHTML = `<div class="text-rose-400 text-center py-3">${escapeHtml(err.message)}</div>`;
+    }
+  }
+};
+
+window.closeMemberDetail = function() {
+  const modal = document.getElementById('member-detail-modal');
+  if (modal) modal.classList.add('hidden');
 };
 
 window.updateLevel = async function(pid, newLevel) {

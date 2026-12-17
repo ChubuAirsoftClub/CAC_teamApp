@@ -214,9 +214,9 @@
     <!-- TAB 4: MEMBER MANAGEMENT -->
     <section id="sec-members" class="hidden space-y-4">
       <div class="bg-slate-800 rounded-xl p-4 border border-slate-700 space-y-3">
-        <h2 class="text-xs font-bold text-amber-400 uppercase tracking-wider">部員の登録</h2>
+        <h2 class="text-xs font-bold text-amber-400 uppercase tracking-wider">一時ゲストの追加</h2>
         <div class="flex gap-2">
-          <input type="text" id="new-member-name" placeholder="名前（例: 才間）" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500">
+          <input type="text" id="new-member-name" placeholder="ゲスト名（例: ゲストA）" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500">
           <select id="new-member-level" class="bg-slate-900 border border-slate-700 text-slate-200 text-xs rounded-lg px-2 py-2">
             <option value="1">Lv.1</option>
             <option value="2" selected>Lv.2</option>
@@ -232,17 +232,22 @@
           <button onclick="addSingleMember()" class="bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold px-3 py-2 rounded-lg text-sm transition">追加</button>
         </div>
         <div class="pt-2">
-          <textarea id="bulk-members" rows="3" placeholder="改行区切りで一括登録（※Lv.1で登録されます）&#10;才間&#10;永塘&#10;眞部&#10;富田" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-xs text-white focus:outline-none focus:border-amber-500"></textarea>
-          <button onclick="addBulkMembers()" class="mt-2 w-full bg-slate-700 hover:bg-slate-650 text-xs font-bold py-2 rounded-lg transition text-slate-200">一括登録する</button>
+          <textarea id="bulk-members" rows="3" placeholder="改行区切りでゲスト一括追加（※Lv.1）" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-xs text-white focus:outline-none focus:border-amber-500"></textarea>
+          <button onclick="addBulkMembers()" class="mt-2 w-full bg-slate-700 hover:bg-slate-650 text-xs font-bold py-2 rounded-lg transition text-slate-200">一括追加</button>
         </div>
       </div>
 
       <div class="bg-slate-800 rounded-xl p-4 border border-slate-700 space-y-3">
-        <div class="flex justify-between items-center">
-          <h2 class="text-xs font-bold text-slate-400 uppercase">登録部員管理（振分チェック・レベル・チーム変更）</h2>
-          <span class="text-[10px] text-amber-400">☑ = 振り分け対象</span>
+        <div class="flex justify-between items-center gap-2">
+          <div>
+            <h2 class="text-xs font-bold text-slate-400 uppercase">部員・ゲスト一覧</h2>
+            <span class="text-[10px] text-amber-400">☑ = 振り分け対象</span>
+          </div>
+          <button type="button" onclick="syncTodayCheckIns()" class="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-2.5 py-1.5 rounded-lg text-[11px] transition flex items-center gap-1.5 shrink-0">
+            <i class="fa-solid fa-qrcode"></i> 当日QR受付を反映
+          </button>
         </div>
-        <div id="members-list" class="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+        <div id="members-list" class="space-y-1.5 max-h-80 overflow-y-auto pr-1">
           <!-- Member Items Injected Here -->
         </div>
       </div>
@@ -300,6 +305,23 @@
       </div>
     </section>
   </main>
+
+  <!-- 部員詳細モーダル -->
+  <div id="member-detail-modal" class="hidden fixed inset-0 z-[110] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4" onclick="if (event.target === this) closeMemberDetail()">
+    <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 w-full max-w-sm space-y-3 shadow-2xl">
+      <div class="flex justify-between items-center border-b border-slate-700 pb-2">
+        <h3 class="text-sm font-bold text-amber-400 flex items-center gap-2">
+          <i class="fa-solid fa-id-card"></i>
+          <span id="detail-member-name">部員詳細</span>
+        </h3>
+        <button type="button" onclick="closeMemberDetail()" class="text-slate-400 hover:text-white text-sm px-1">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
+      <div id="member-detail-body" class="space-y-2 text-xs text-slate-200"></div>
+      <button type="button" onclick="closeMemberDetail()" class="w-full bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold py-2 rounded-lg text-xs transition">閉じる</button>
+    </div>
+  </div>
 
   <!-- 外部JavaScriptファイルの読み込み -->
   <script type="module" src="script.js"></script>

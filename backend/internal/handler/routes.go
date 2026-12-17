@@ -22,6 +22,8 @@ func (h *APIHandler) RegisterAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/reset-all", h.ResetAll)
 
 	mux.HandleFunc("POST /api/admin/members", h.AddMembers)
+	mux.HandleFunc("POST /api/admin/members/sync-checkins", h.SyncTodayCheckIns)
+	mux.HandleFunc("GET /api/admin/members/{id}/detail", h.GetMemberDetail)
 	mux.HandleFunc("PUT /api/admin/members/{id}", h.UpdateMember)
 	mux.HandleFunc("DELETE /api/admin/members/{id}", h.DeleteMember)
 

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ChubuAirsoftClub/CAC_teamApp/backend/internal/baseclient"
 	"github.com/ChubuAirsoftClub/CAC_teamApp/backend/internal/model"
 	"github.com/ChubuAirsoftClub/CAC_teamApp/backend/internal/store"
 )
@@ -27,12 +29,13 @@ type authMemberContextKey struct{}
 
 // APIHandler は全 API エンドポイントのハンドラです
 type APIHandler struct {
-	Store store.Store
+	Store      store.Store
+	BaseClient baseclient.Client
 }
 
 // NewAPIHandler は新しい APIHandler を生成します
-func NewAPIHandler(s store.Store) *APIHandler {
-	return &APIHandler{Store: s}
+func NewAPIHandler(s store.Store, bc baseclient.Client) *APIHandler {
+	return &APIHandler{Store: s, BaseClient: bc}
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
@@ -138,7 +141,12 @@ func (h *APIHandler) RequireAdmin(next http.Handler) http.Handler {
 				writeError(w, http.StatusUnauthorized, "管理者ログインが必要です")
 				return
 			}
-			admin, ok := h.Store.GetAdminBySession(r.Context(), token)
+			sess, ok := h.Store.GetSession(r.Context(), token)
+			if !ok {
+				writeError(w, http.StatusUnauthorized, "管理者ログインが必要です")
+				return
+			}
+			admin, ok := h.verifySessionWithBase(r.Context(), sess)
 			if !ok {
 				writeError(w, http.StatusUnauthorized, "管理者ログインが必要です")
 				return
@@ -154,21 +162,145 @@ func (h *APIHandler) getAuthAdmin(r *http.Request) (model.AdminMember, bool) {
 	return m, ok && m.ID != ""
 }
 
-func makeETag(updatedAt string) string {
-	if updatedAt == "" {
-		return `"init"`
+func (h *APIHandler) verifySessionWithBase(ctx context.Context, sess model.Session) (model.AdminMember, bool) {
+	if h.BaseClient == nil {
+		return model.AdminMember{}, false
 	}
-	return `"` + updatedAt + `"`
+	members, err := h.BaseClient.GetMembers(ctx, false)
+	if err != nil {
+		slog.Warn("base APIでのセッション検証に失敗しました", "member_id", sess.MemberID, "error", err)
+		return model.AdminMember{}, false
+	}
+	for _, m := range members {
+		if m.ID == sess.MemberID {
+			if m.Role != model.RoleAdmin {
+				_ = h.Store.DeleteSession(ctx, sess.Token)
+				return model.AdminMember{}, false
+			}
+			return model.AdminMember{
+				ID:             m.ID,
+				Name:           m.Name,
+				EmployeeNumber: m.EmployeeNumber,
+				Role:           m.Role,
+			}, true
+		}
+	}
+	_ = h.Store.DeleteSession(ctx, sess.Token)
+	return model.AdminMember{}, false
 }
 
-func checkNotModified(w http.ResponseWriter, r *http.Request, updatedAt string) bool {
-	etag := makeETag(updatedAt)
+func writeJSONWithContentETag(w http.ResponseWriter, r *http.Request, payload any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		slog.Error("JSONシリアライズに失敗しました", "error", err)
+		writeError(w, http.StatusInternalServerError, "データの生成に失敗しました")
+		return
+	}
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
 	w.Header().Set("ETag", etag)
 	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
 		w.WriteHeader(http.StatusNotModified)
-		return true
+		return
 	}
-	return false
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (h *APIHandler) buildBaseMemberMap(ctx context.Context, forceRefresh bool) (map[string]baseclient.Member, []baseclient.Member, error) {
+	if h.BaseClient == nil {
+		return nil, nil, baseclient.ErrBaseUnavailable
+	}
+	list, err := h.BaseClient.GetMembers(ctx, forceRefresh)
+	if err != nil {
+		return nil, nil, err
+	}
+	m := make(map[string]baseclient.Member, len(list))
+	for _, bm := range list {
+		m[bm.ID] = bm
+	}
+	return m, list, nil
+}
+
+func (h *APIHandler) buildMergedState(ctx context.Context, raw model.TacticalData, forceRefresh bool) model.TacticalData {
+	raw.NormalizeSlices()
+	if h.BaseClient == nil {
+		return raw
+	}
+
+	baseList, errMembers := h.BaseClient.GetMembers(ctx, forceRefresh)
+	if errMembers != nil {
+		slog.Warn("base部員一覧の取得に失敗したため保存済み状態でフォールバックします", "error", errMembers)
+		return raw
+	}
+
+	checkInMap := make(map[string]baseclient.CheckInMember)
+	if checkIns, errChk := h.BaseClient.GetTodayCheckIns(ctx, forceRefresh); errChk != nil {
+		slog.Warn("当日QR受付一覧の取得に失敗しました", "error", errChk)
+	} else {
+		for _, chk := range checkIns {
+			prev, exists := checkInMap[chk.ID]
+			if !exists || chk.ScannedAt.After(prev.ScannedAt) {
+				checkInMap[chk.ID] = chk
+			}
+		}
+	}
+
+	savedByID := make(map[string]model.Player, len(raw.Players))
+	for _, p := range raw.Players {
+		normID := strings.TrimPrefix(p.ID, "p_sync_")
+		p.ID = normID
+		savedByID[normID] = p
+	}
+
+	baseIDs := make(map[string]bool, len(baseList))
+	mergedPlayers := make([]model.Player, 0, len(baseList)+len(raw.Players))
+
+	for _, bm := range baseList {
+		baseIDs[bm.ID] = true
+		p := model.Player{
+			ID:     bm.ID,
+			Source: model.PlayerSourceBase,
+			Name:   bm.Name,
+			Level:  model.NormalizeLevel(bm.Level),
+			Role:   bm.Role,
+			Active: false,
+		}
+		if saved, ok := savedByID[bm.ID]; ok {
+			p.TeamID = saved.TeamID
+			p.Points = saved.Points
+			p.Active = saved.Active
+		}
+		if chk, ok := checkInMap[bm.ID]; ok {
+			scanned := chk.ScannedAt
+			p.CheckedInToday = true
+			p.ScannedAt = &scanned
+		}
+		mergedPlayers = append(mergedPlayers, p)
+	}
+
+	for _, p := range raw.Players {
+		normID := strings.TrimPrefix(p.ID, "p_sync_")
+		if baseIDs[normID] {
+			continue
+		}
+		src := p.Source
+		if src == "" {
+			src = model.PlayerSourceGuest
+		}
+		// 退部済み等で base から消えた部員はポイントがある場合のみ表示維持、ゲストは常に維持
+		if src == model.PlayerSourceBase && p.Points == 0 {
+			continue
+		}
+		p.ID = normID
+		p.Source = src
+		p.Level = model.NormalizeLevel(p.Level)
+		mergedPlayers = append(mergedPlayers, p)
+	}
+
+	raw.Players = mergedPlayers
+	return raw
 }
 
 func newPrefixedID(prefix string) string {
@@ -200,11 +332,9 @@ func (h *APIHandler) GetPublicState(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "データの取得に失敗しました")
 		return
 	}
+	merged := h.buildMergedState(r.Context(), state, false)
 	w.Header().Set("Cache-Control", "no-cache")
-	if checkNotModified(w, r, state.UpdatedAt) {
-		return
-	}
-	writeJSON(w, http.StatusOK, model.ToPublicState(state))
+	writeJSONWithContentETag(w, r, model.ToPublicState(merged))
 }
 
 func (h *APIHandler) GetAdminState(w http.ResponseWriter, r *http.Request) {
@@ -214,11 +344,9 @@ func (h *APIHandler) GetAdminState(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "データの取得に失敗しました")
 		return
 	}
+	merged := h.buildMergedState(r.Context(), state, false)
 	w.Header().Set("Cache-Control", "no-cache, private")
-	if checkNotModified(w, r, state.UpdatedAt) {
-		return
-	}
-	writeJSON(w, http.StatusOK, state)
+	writeJSONWithContentETag(w, r, merged)
 }
 
 type loginRequest struct {
@@ -238,19 +366,32 @@ func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	admin, sess, err := h.Store.AuthenticateAdmin(r.Context(), identifier, req.Password)
+	identity, err := h.BaseClient.VerifyAdmin(r.Context(), identifier, req.Password)
 	if err != nil {
 		switch {
-		case errors.Is(err, store.ErrUnauthorized):
+		case errors.Is(err, baseclient.ErrUnauthorized):
 			writeError(w, http.StatusUnauthorized, "社員番号（または名前）またはパスワードが正しくありません")
-		case errors.Is(err, store.ErrForbidden):
+		case errors.Is(err, baseclient.ErrForbidden):
 			writeError(w, http.StatusForbidden, "管理者権限がありません")
-		case errors.Is(err, store.ErrPasswordChangeReq):
+		case errors.Is(err, baseclient.ErrPasswordChangeReq):
 			writeError(w, http.StatusForbidden, "base.chubu-airsoft-club.app で初回パスワード変更を完了してください")
 		default:
 			slog.Error("ログイン処理に失敗しました", "error", err)
-			writeError(w, http.StatusInternalServerError, "ログイン処理に失敗しました")
+			writeError(w, http.StatusServiceUnavailable, "base 認証サービスに接続できませんでした")
 		}
+		return
+	}
+
+	admin := model.AdminMember{
+		ID:             identity.ID,
+		Name:           identity.Name,
+		EmployeeNumber: identity.EmployeeNumber,
+		Role:           identity.Role,
+	}
+	sess, err := h.Store.CreateSession(r.Context(), admin)
+	if err != nil {
+		slog.Error("セッション保存に失敗しました", "error", err)
+		writeError(w, http.StatusInternalServerError, "ログイン処理に失敗しました")
 		return
 	}
 
@@ -343,7 +484,19 @@ func (h *APIHandler) SSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, sess, err := h.Store.ConsumeSSOCode(r.Context(), code, "teaming", queryState)
+	identity, err := h.BaseClient.ExchangeSSOCode(r.Context(), code, "teaming", queryState)
+	if err != nil {
+		http.Redirect(w, r, "/admin?sso_error=1", http.StatusFound)
+		return
+	}
+
+	admin := model.AdminMember{
+		ID:             identity.ID,
+		Name:           identity.Name,
+		EmployeeNumber: identity.EmployeeNumber,
+		Role:           identity.Role,
+	}
+	sess, err := h.Store.CreateSession(r.Context(), admin)
 	if err != nil {
 		http.Redirect(w, r, "/admin?sso_error=1", http.StatusFound)
 		return
@@ -358,6 +511,40 @@ type addPointsRequest struct {
 	TargetID   string `json:"targetId"`
 	Reason     string `json:"reason"`
 	Pts        int    `json:"pts"`
+}
+
+func (h *APIHandler) writeMergedAdminState(w http.ResponseWriter, r *http.Request, updated model.TacticalData) {
+	merged := h.buildMergedState(r.Context(), updated, false)
+	w.Header().Set("Cache-Control", "no-cache, private")
+	writeJSONWithContentETag(w, r, merged)
+}
+
+func findOrUpsertPlayer(s *model.TacticalData, id string, baseMap map[string]baseclient.Member) *model.Player {
+	normID := strings.TrimPrefix(id, "p_sync_")
+	for i := range s.Players {
+		if strings.TrimPrefix(s.Players[i].ID, "p_sync_") == normID {
+			s.Players[i].ID = normID
+			if bm, ok := baseMap[normID]; ok {
+				s.Players[i].Source = model.PlayerSourceBase
+				s.Players[i].Name = bm.Name
+				s.Players[i].Level = model.NormalizeLevel(bm.Level)
+			}
+			return &s.Players[i]
+		}
+	}
+	if bm, ok := baseMap[normID]; ok {
+		s.Players = append(s.Players, model.Player{
+			ID:     bm.ID,
+			Source: model.PlayerSourceBase,
+			Name:   bm.Name,
+			Level:  model.NormalizeLevel(bm.Level),
+			TeamID: "",
+			Points: 0,
+			Active: false,
+		})
+		return &s.Players[len(s.Players)-1]
+	}
+	return nil
 }
 
 func (h *APIHandler) AddPoints(w http.ResponseWriter, r *http.Request) {
@@ -375,6 +562,8 @@ func (h *APIHandler) AddPoints(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ポイント数は -1000〜1000 の範囲で指定してください")
 		return
 	}
+
+	baseMap, _, _ := h.buildBaseMemberMap(r.Context(), false)
 
 	updated, err := h.Store.MutateState(r.Context(), func(s *model.TacticalData) error {
 		switch req.TargetType {
@@ -406,13 +595,7 @@ func (h *APIHandler) AddPoints(w http.ResponseWriter, r *http.Request) {
 			}
 			s.GlobalLogs = append([]model.LogEntry{entry}, s.GlobalLogs...)
 		case "individual":
-			var targetPlayer *model.Player
-			for i := range s.Players {
-				if s.Players[i].ID == req.TargetID {
-					targetPlayer = &s.Players[i]
-					break
-				}
-			}
+			targetPlayer := findOrUpsertPlayer(s, req.TargetID, baseMap)
 			if targetPlayer == nil {
 				return fmt.Errorf("%w: 部員が見つかりません", store.ErrNotFound)
 			}
@@ -432,7 +615,7 @@ func (h *APIHandler) AddPoints(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "ポイントの加算に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 type adjustPointsRequest struct {
@@ -451,20 +634,21 @@ func (h *APIHandler) AdjustPoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	baseMap, _, _ := h.buildBaseMemberMap(r.Context(), false)
+
 	updated, err := h.Store.MutateState(r.Context(), func(s *model.TacticalData) error {
-		for i := range s.Players {
-			if s.Players[i].ID == req.PlayerID {
-				s.Players[i].Points = max(0, s.Players[i].Points+req.Delta)
-				return nil
-			}
+		target := findOrUpsertPlayer(s, req.PlayerID, baseMap)
+		if target == nil {
+			return fmt.Errorf("%w: 部員が見つかりません", store.ErrNotFound)
 		}
-		return fmt.Errorf("%w: 部員が見つかりません", store.ErrNotFound)
+		target.Points = max(0, target.Points+req.Delta)
+		return nil
 	})
 	if err != nil {
 		handleMutateError(w, err, "ポイント調整に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 func (h *APIHandler) ResetPoints(w http.ResponseWriter, r *http.Request) {
@@ -479,7 +663,7 @@ func (h *APIHandler) ResetPoints(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "ポイントリセットに失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 func (h *APIHandler) ResetAll(w http.ResponseWriter, r *http.Request) {
@@ -493,7 +677,7 @@ func (h *APIHandler) ResetAll(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "全削除リセットに失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 type addMembersRequest struct {
@@ -531,7 +715,8 @@ func (h *APIHandler) AddMembers(w http.ResponseWriter, r *http.Request) {
 	updated, err := h.Store.MutateState(r.Context(), func(s *model.TacticalData) error {
 		for _, n := range cleanNames {
 			s.Players = append(s.Players, model.Player{
-				ID:     newPrefixedID("p_"),
+				ID:     newPrefixedID("g_"),
+				Source: model.PlayerSourceGuest,
 				Name:   n,
 				Level:  req.Level,
 				TeamID: "",
@@ -542,10 +727,10 @@ func (h *APIHandler) AddMembers(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		handleMutateError(w, err, "部員登録に失敗しました")
+		handleMutateError(w, err, "一時ゲスト登録に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 type updateMemberRequest struct {
@@ -570,16 +755,17 @@ func (h *APIHandler) UpdateMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	baseMap, _, _ := h.buildBaseMemberMap(r.Context(), false)
+	normID := strings.TrimPrefix(id, "p_sync_")
+	_, isBaseMember := baseMap[normID]
+
 	updated, err := h.Store.MutateState(r.Context(), func(s *model.TacticalData) error {
-		var target *model.Player
-		for i := range s.Players {
-			if s.Players[i].ID == id {
-				target = &s.Players[i]
-				break
-			}
-		}
+		target := findOrUpsertPlayer(s, id, baseMap)
 		if target == nil {
 			return fmt.Errorf("%w: 部員が見つかりません", store.ErrNotFound)
+		}
+		if (isBaseMember || target.Source == model.PlayerSourceBase) && req.Level != nil {
+			return fmt.Errorf("%w: 部員のレベルは base で変更してください", store.ErrBadRequest)
 		}
 		if req.TeamID != nil && *req.TeamID != "" {
 			teamExists := false
@@ -608,32 +794,127 @@ func (h *APIHandler) UpdateMember(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "部員情報の更新に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 func (h *APIHandler) DeleteMember(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
+	baseMap, _, _ := h.buildBaseMemberMap(r.Context(), false)
+	normID := strings.TrimPrefix(id, "p_sync_")
+	if _, isBase := baseMap[normID]; isBase {
+		writeError(w, http.StatusBadRequest, "base 登録部員は削除できません")
+		return
+	}
+
 	updated, err := h.Store.MutateState(r.Context(), func(s *model.TacticalData) error {
 		filtered := make([]model.Player, 0, len(s.Players))
 		found := false
 		for _, p := range s.Players {
-			if p.ID == id {
+			if strings.TrimPrefix(p.ID, "p_sync_") == normID {
+				if p.Source == model.PlayerSourceBase {
+					return fmt.Errorf("%w: base 登録部員は削除できません", store.ErrBadRequest)
+				}
 				found = true
 				continue
 			}
 			filtered = append(filtered, p)
 		}
 		if !found {
-			return fmt.Errorf("%w: 部員が見つかりません", store.ErrNotFound)
+			return fmt.Errorf("%w: ゲストが見つかりません", store.ErrNotFound)
 		}
 		s.Players = filtered
 		return nil
 	})
 	if err != nil {
-		handleMutateError(w, err, "部員の削除に失敗しました")
+		handleMutateError(w, err, "一時ゲストの削除に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
+}
+
+// SyncTodayCheckIns は base から当日のQR出席者を取得し、参加対象(active=true)へ反映します
+func (h *APIHandler) SyncTodayCheckIns(w http.ResponseWriter, r *http.Request) {
+	if h.BaseClient == nil {
+		writeError(w, http.StatusServiceUnavailable, "base APIに接続できません")
+		return
+	}
+	baseMap, _, err := h.buildBaseMemberMap(r.Context(), true)
+	if err != nil {
+		slog.Error("base部員一覧の取得に失敗しました", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "base からの部員取得に失敗しました")
+		return
+	}
+	checkIns, err := h.BaseClient.GetTodayCheckIns(r.Context(), true)
+	if err != nil {
+		slog.Error("当日QR出席一覧の取得に失敗しました", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "base からの当日QR受付取得に失敗しました")
+		return
+	}
+
+	checkedInIDs := make(map[string]baseclient.CheckInMember, len(checkIns))
+	for _, chk := range checkIns {
+		checkedInIDs[chk.ID] = chk
+	}
+
+	updated, err := h.Store.MutateState(r.Context(), func(s *model.TacticalData) error {
+		for id, chk := range checkedInIDs {
+			p := findOrUpsertPlayer(s, id, baseMap)
+			if p == nil {
+				s.Players = append(s.Players, model.Player{
+					ID:     chk.ID,
+					Source: model.PlayerSourceBase,
+					Name:   chk.Name,
+					Level:  model.NormalizeLevel(chk.Level),
+					Active: true,
+				})
+				continue
+			}
+			p.Active = true
+			p.Name = chk.Name
+			p.Level = model.NormalizeLevel(chk.Level)
+		}
+		return nil
+	})
+	if err != nil {
+		handleMutateError(w, err, "当日QR受付の反映に失敗しました")
+		return
+	}
+
+	merged := h.buildMergedState(r.Context(), updated, false)
+	type syncResponse struct {
+		model.TacticalData
+		SyncedCount int `json:"syncedCount"`
+	}
+	w.Header().Set("Cache-Control", "no-cache, private")
+	writeJSONWithContentETag(w, r, syncResponse{
+		TacticalData: merged,
+		SyncedCount:  len(checkedInIDs),
+	})
+}
+
+// GetMemberDetail は管理者向けに base の単一部員詳細（出席統計・当日QR打刻情報）を返却します
+func (h *APIHandler) GetMemberDetail(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "部員IDが必要です")
+		return
+	}
+	if h.BaseClient == nil {
+		writeError(w, http.StatusServiceUnavailable, "base APIに接続できません")
+		return
+	}
+	detail, err := h.BaseClient.GetMemberDetail(r.Context(), id)
+	if err != nil {
+		switch {
+		case errors.Is(err, baseclient.ErrNotFound):
+			writeError(w, http.StatusNotFound, "指定された部員が見つかりません")
+		default:
+			slog.Error("部員詳細の取得に失敗しました", "member_id", id, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "base からの部員詳細取得に失敗しました")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
 }
 
 type addTeamRequest struct {
@@ -669,7 +950,7 @@ func (h *APIHandler) AddTeam(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "チーム作成に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 func (h *APIHandler) DeleteTeam(w http.ResponseWriter, r *http.Request) {
@@ -699,7 +980,7 @@ func (h *APIHandler) DeleteTeam(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "チーム削除に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 func shufflePlayersCrypto(players []model.Player) error {
@@ -715,14 +996,21 @@ func shufflePlayersCrypto(players []model.Player) error {
 }
 
 func (h *APIHandler) AutoAssignTeams(w http.ResponseWriter, r *http.Request) {
+	baseMap, _, _ := h.buildBaseMemberMap(r.Context(), false)
+
 	updated, err := h.Store.MutateState(r.Context(), func(s *model.TacticalData) error {
 		if len(s.Teams) == 0 {
 			return fmt.Errorf("%w: チームが作成されていません。先にチームを作成してください", store.ErrBadRequest)
 		}
 		active := make([]model.Player, 0, len(s.Players))
-		for _, p := range s.Players {
-			if p.Active {
-				active = append(active, p)
+		for i := range s.Players {
+			normID := strings.TrimPrefix(s.Players[i].ID, "p_sync_")
+			if bm, ok := baseMap[normID]; ok {
+				s.Players[i].Level = model.NormalizeLevel(bm.Level)
+				s.Players[i].Name = bm.Name
+			}
+			if s.Players[i].Active {
+				active = append(active, s.Players[i])
 			}
 		}
 		if len(active) == 0 {
@@ -774,7 +1062,7 @@ func (h *APIHandler) AutoAssignTeams(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "チーム自動振り分けに失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 type addPointRuleRequest struct {
@@ -818,7 +1106,7 @@ func (h *APIHandler) AddPointRule(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "ポイント項目の追加に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 func (h *APIHandler) DeletePointRule(w http.ResponseWriter, r *http.Request) {
@@ -843,7 +1131,7 @@ func (h *APIHandler) DeletePointRule(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "ポイント項目の削除に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 type gameRuleRequest struct {
@@ -890,7 +1178,7 @@ func (h *APIHandler) AddGameRule(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "ゲームルールの追加に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 func (h *APIHandler) UpdateGameRule(w http.ResponseWriter, r *http.Request) {
@@ -920,7 +1208,7 @@ func (h *APIHandler) UpdateGameRule(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "ゲームルールの更新に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }
 
 func (h *APIHandler) DeleteGameRule(w http.ResponseWriter, r *http.Request) {
@@ -945,5 +1233,5 @@ func (h *APIHandler) DeleteGameRule(w http.ResponseWriter, r *http.Request) {
 		handleMutateError(w, err, "ゲームルールの削除に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	h.writeMergedAdminState(w, r, updated)
 }

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ChubuAirsoftClub/CAC_teamApp/backend/internal/baseclient"
 	"github.com/ChubuAirsoftClub/CAC_teamApp/backend/internal/handler"
 	"github.com/ChubuAirsoftClub/CAC_teamApp/backend/internal/middleware"
 	"github.com/ChubuAirsoftClub/CAC_teamApp/backend/internal/store"
@@ -72,7 +73,15 @@ func main() {
 	}
 	defer func() { _ = appStore.Close() }()
 
-	apiHandler := handler.NewAPIHandler(appStore)
+	var bc baseclient.Client
+	if os.Getenv("K_SERVICE") != "" || os.Getenv("FIRESTORE_PROJECT_ID") != "" || os.Getenv("BASE_APP_URL") != "" {
+		bc = baseclient.NewHTTPClient()
+	} else {
+		slog.Info("ローカル開発モードのため MockBaseClient を使用します")
+		bc = baseclient.NewMockClient()
+	}
+
+	apiHandler := handler.NewAPIHandler(appStore, bc)
 	mux := http.NewServeMux()
 	apiHandler.RegisterAPIRoutes(mux)
 

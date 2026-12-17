@@ -4,6 +4,8 @@ import "time"
 
 const (
 	RoleAdmin          = "admin"
+	PlayerSourceBase   = "base"
+	PlayerSourceGuest  = "guest"
 	MinMemberLevel     = 1
 	MaxMemberLevel     = 10
 	DefaultMemberLevel = 1
@@ -35,12 +37,16 @@ func NormalizeLevel(level int) int {
 
 // Player は管理者・内部ストア用のプレイヤー情報です
 type Player struct {
-	ID     string `json:"id" firestore:"id"`
-	Name   string `json:"name" firestore:"name"`
-	Level  int    `json:"level" firestore:"level"`
-	TeamID string `json:"teamId" firestore:"teamId"`
-	Points int    `json:"points" firestore:"points"`
-	Active bool   `json:"active" firestore:"active"`
+	ID             string     `json:"id" firestore:"id"`
+	Source         string     `json:"source,omitempty" firestore:"source,omitempty"` // "base" | "guest"
+	Name           string     `json:"name" firestore:"name"`
+	Level          int        `json:"level" firestore:"level"`
+	Role           string     `json:"role,omitempty" firestore:"-"`
+	CheckedInToday bool       `json:"checkedInToday,omitempty" firestore:"-"`
+	ScannedAt      *time.Time `json:"scannedAt,omitempty" firestore:"-"`
+	TeamID         string     `json:"teamId" firestore:"teamId"`
+	Points         int        `json:"points" firestore:"points"`
+	Active         bool       `json:"active" firestore:"active"`
 }
 
 // PublicPlayer は一般閲覧API向けに内部レベルを除外したプレイヤー情報です
@@ -102,34 +108,23 @@ type PublicState struct {
 	UpdatedAt  string         `json:"updatedAt"`
 }
 
-// AdminMember は認証対象となる管理者部員情報です
+// AdminMember は認証済み管理者情報です
 type AdminMember struct {
-	ID                 string     `json:"id"`
-	Name               string     `json:"name"`
-	EmployeeNumber     string     `json:"employee_number"`
-	Role               string     `json:"role"`
-	PasswordHash       string     `json:"-"`
-	MustChangePassword bool       `json:"-"`
-	DeletedAt          *time.Time `json:"-"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	EmployeeNumber string `json:"employee_number"`
+	Role           string `json:"role"`
 }
 
-// Session は Base アプリと互換性のある sessions コレクション構造です
+// Session は teaming アプリ専用の teaming_sessions コレクション構造です
 type Session struct {
-	Token     string    `json:"token" firestore:"token"`
-	MemberID  string    `json:"member_id" firestore:"member_id"`
-	Role      string    `json:"role" firestore:"role"`
-	ExpiresAt time.Time `json:"expires_at" firestore:"expires_at"`
-	CreatedAt time.Time `json:"created_at" firestore:"created_at"`
-}
-
-// SSOCode は base アプリから発行された短命ワンタイム認証コードです
-type SSOCode struct {
-	Code      string    `json:"code" firestore:"code"`
-	MemberID  string    `json:"member_id" firestore:"member_id"`
-	Target    string    `json:"target" firestore:"target"`
-	State     string    `json:"state" firestore:"state"`
-	ExpiresAt time.Time `json:"expires_at" firestore:"expires_at"`
-	CreatedAt time.Time `json:"created_at" firestore:"created_at"`
+	Token          string    `json:"token" firestore:"token"`
+	MemberID       string    `json:"member_id" firestore:"member_id"`
+	MemberName     string    `json:"member_name" firestore:"member_name"`
+	EmployeeNumber string    `json:"employee_number" firestore:"employee_number"`
+	Role           string    `json:"role" firestore:"role"`
+	ExpiresAt      time.Time `json:"expires_at" firestore:"expires_at"`
+	CreatedAt      time.Time `json:"created_at" firestore:"created_at"`
 }
 
 // DefaultTeams は初期チーム一覧を返します
@@ -171,18 +166,21 @@ func (d *TacticalData) NormalizeSlices() {
 	}
 }
 
-// ToPublicState は TacticalData から一般閲覧向けの公開状態を構築します
+// ToPublicState は TacticalData から一般閲覧向けの公開状態を構築します（未参加0pt・機密項目を除外）
 func ToPublicState(d TacticalData) PublicState {
 	d.NormalizeSlices()
-	pubPlayers := make([]PublicPlayer, len(d.Players))
-	for i, p := range d.Players {
-		pubPlayers[i] = PublicPlayer{
+	pubPlayers := make([]PublicPlayer, 0, len(d.Players))
+	for _, p := range d.Players {
+		if !p.Active && p.Points == 0 {
+			continue
+		}
+		pubPlayers = append(pubPlayers, PublicPlayer{
 			ID:     p.ID,
 			Name:   p.Name,
 			TeamID: p.TeamID,
 			Points: p.Points,
 			Active: p.Active,
-		}
+		})
 	}
 	return PublicState{
 		Players:    pubPlayers,

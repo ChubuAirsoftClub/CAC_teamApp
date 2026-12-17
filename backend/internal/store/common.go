@@ -8,103 +8,32 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/ChubuAirsoftClub/CAC_teamApp/backend/internal/model"
 )
 
 var (
-	ErrNotFound            = errors.New("not found")
-	ErrBadRequest          = errors.New("bad request")
-	ErrUnauthorized        = errors.New("unauthorized")
-	ErrForbidden           = errors.New("forbidden")
-	ErrPasswordChangeReq   = errors.New("password change required")
-	dummyBcryptHash        = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+	ErrNotFound          = errors.New("not found")
+	ErrBadRequest        = errors.New("bad request")
+	ErrUnauthorized      = errors.New("unauthorized")
+	ErrForbidden         = errors.New("forbidden")
+	ErrPasswordChangeReq = errors.New("password change required")
 )
 
-func verifyPasswordHash(hash, password string) bool {
-	if hash == "" || password == "" {
-		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
-		return false
-	}
-	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
-}
-
-func newSessionModel(memberID, role string) (model.Session, error) {
+func newSessionModel(admin model.AdminMember) (model.Session, error) {
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
 		return model.Session{}, fmt.Errorf("セッショントークン生成に失敗しました: %w", err)
 	}
 	now := time.Now()
 	return model.Session{
-		Token:     hex.EncodeToString(b),
-		MemberID:  memberID,
-		Role:      role,
-		ExpiresAt: now.Add(30 * 24 * time.Hour),
-		CreatedAt: now,
+		Token:          hex.EncodeToString(b),
+		MemberID:       admin.ID,
+		MemberName:     admin.Name,
+		EmployeeNumber: admin.EmployeeNumber,
+		Role:           admin.Role,
+		ExpiresAt:      now.Add(7 * 24 * time.Hour),
+		CreatedAt:      now,
 	}, nil
-}
-
-func findMemberByIdentifier(members []model.AdminMember, identifier string) (model.AdminMember, bool) {
-	clean := strings.TrimSpace(identifier)
-	if clean == "" {
-		return model.AdminMember{}, false
-	}
-	var empFallback *model.AdminMember
-	for _, m := range members {
-		if m.DeletedAt != nil && !m.DeletedAt.IsZero() {
-			continue
-		}
-		if m.EmployeeNumber != "" && strings.EqualFold(m.EmployeeNumber, clean) {
-			if m.PasswordHash != "" {
-				return m, true
-			}
-			if empFallback == nil {
-				cp := m
-				empFallback = &cp
-			}
-		}
-	}
-	if empFallback != nil {
-		return *empFallback, true
-	}
-	var nameFallback *model.AdminMember
-	for _, m := range members {
-		if m.DeletedAt != nil && !m.DeletedAt.IsZero() {
-			continue
-		}
-		if strings.EqualFold(m.Name, clean) {
-			if m.PasswordHash != "" {
-				return m, true
-			}
-			if nameFallback == nil {
-				cp := m
-				nameFallback = &cp
-			}
-		}
-	}
-	if nameFallback != nil {
-		return *nameFallback, true
-	}
-	return model.AdminMember{}, false
-}
-
-func authenticateMembersList(members []model.AdminMember, identifier, password string) (model.AdminMember, error) {
-	m, ok := findMemberByIdentifier(members, identifier)
-	if !ok {
-		_ = verifyPasswordHash("", password)
-		return model.AdminMember{}, ErrUnauthorized
-	}
-	if !verifyPasswordHash(m.PasswordHash, password) {
-		return model.AdminMember{}, ErrUnauthorized
-	}
-	if m.Role != model.RoleAdmin {
-		return model.AdminMember{}, ErrForbidden
-	}
-	if m.MustChangePassword {
-		return model.AdminMember{}, ErrPasswordChangeReq
-	}
-	return m, nil
 }
 
 func getStr(data map[string]any, keys ...string) string {
@@ -128,42 +57,6 @@ func getInt(data map[string]any, keys ...string) int {
 		}
 	}
 	return 0
-}
-
-func getTime(data map[string]any, keys ...string) time.Time {
-	for _, k := range keys {
-		if v, ok := data[k].(time.Time); ok && !v.IsZero() {
-			return v
-		}
-	}
-	return time.Time{}
-}
-
-func getBool(data map[string]any, keys ...string) bool {
-	for _, k := range keys {
-		if v, ok := data[k].(bool); ok {
-			return v
-		}
-	}
-	return false
-}
-
-func mapToAdminMember(data map[string]any, fallbackID string) model.AdminMember {
-	m := model.AdminMember{
-		ID:                 getStr(data, "id", "ID"),
-		Name:               getStr(data, "name", "Name"),
-		EmployeeNumber:     getStr(data, "employee_number", "EmployeeNumber", "student_number", "StudentNumber"),
-		Role:               getStr(data, "role", "Role"),
-		PasswordHash:       getStr(data, "password_hash", "PasswordHash"),
-		MustChangePassword: getBool(data, "must_change_password", "MustChangePassword"),
-	}
-	if deletedAt := getTime(data, "deleted_at", "DeletedAt"); !deletedAt.IsZero() {
-		m.DeletedAt = &deletedAt
-	}
-	if m.ID == "" {
-		m.ID = fallbackID
-	}
-	return m
 }
 
 func mapToTacticalData(data map[string]any) model.TacticalData {
@@ -195,8 +88,19 @@ func mapToTacticalData(data map[string]any) model.TacticalData {
 						active = b
 					}
 				}
+				id := getStr(pm, "id")
+				source := getStr(pm, "source")
+				if source == "" {
+					if strings.HasPrefix(id, "p_sync_") {
+						id = strings.TrimPrefix(id, "p_sync_")
+						source = model.PlayerSourceBase
+					} else {
+						source = model.PlayerSourceGuest
+					}
+				}
 				res.Players = append(res.Players, model.Player{
-					ID:     getStr(pm, "id"),
+					ID:     id,
+					Source: source,
 					Name:   getStr(pm, "name"),
 					Level:  model.NormalizeLevel(getInt(pm, "level")),
 					TeamID: getStr(pm, "teamId"),
